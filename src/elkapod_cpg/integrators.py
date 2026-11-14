@@ -1,10 +1,11 @@
 from collections.abc import Callable
+from typing import TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
-type State = NDArray[np.float64]
-type Derivative = Callable[[State], State]
+State: TypeAlias = NDArray[np.float64]
+Derivative: TypeAlias = Callable[[State], State]
 
 
 def euler_step(f: Derivative, state: State, dt: float) -> State:
