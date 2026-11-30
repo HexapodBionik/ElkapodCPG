@@ -83,3 +83,59 @@ def test_partial_reset() -> None:
 def test_partial_reset_requires_batch() -> None:
     with pytest.raises(ValueError):
         make(None).reset(env_ids=[0])
+
+
+def make_residual(batch_size: int | None) -> RLCPGController:
+    return RLCPGController(
+        1.0,
+        2 * np.pi,
+        1.0,
+        TRIPOD,
+        synth(),
+        batch_size=batch_size,
+        use_height_residual=True,
+        height_residual_tau=0.05,
+    )
+
+
+def test_vectorised_synthesizer_matches_scalar_with_residual() -> None:
+    rng = np.random.default_rng(2)
+    r, theta, phi = rng.uniform(0.5, 2, 50), rng.uniform(0, 2 * np.pi, 50), rng.uniform(-3, 3, 50)
+    d = rng.uniform(-0.03, 0.03, 50)
+    expected = np.array(
+        [synth().computeFootPosition(*args) for args in zip(r, theta, phi, d, strict=True)]
+    )
+    np.testing.assert_allclose(synth().compute_foot_positions(r, theta, phi, d), expected)
+
+
+def test_batched_height_residual_matches_independent_controllers() -> None:
+    rng = np.random.default_rng(3)
+    states = random_states(rng)
+    batched = make_residual(B)
+    batched.reset(states)
+    singles = [make_residual(None) for _ in range(B)]
+    for single, state in zip(singles, states, strict=True):
+        single.reset(state)
+
+    for _ in range(50):
+        actions = rng.uniform(-1, 1, (B, 24))
+        feet = batched.step(0.01, actions)
+        for i, single in enumerate(singles):
+            np.testing.assert_allclose(feet[i], single.step(0.01, actions[i]), atol=1e-12)
+    assert batched.height_residual.shape == (B, 6)
+    assert np.abs(batched.height_residual).max() > 1e-4
+    assert batched.observation().shape == (B, 30)
+
+
+def test_partial_reset_clears_height_residual() -> None:
+    ctrl = make_residual(B)
+    ctrl.apply_action(np.ones((B, 24)))
+    for _ in range(20):
+        ctrl.step(0.01)
+    before = ctrl.height_residual
+    assert np.all(before > 0.0)
+    ctrl.reset(env_ids=[1, 3])
+    np.testing.assert_allclose(ctrl.height_residual[[0, 2]], before[[0, 2]])
+    np.testing.assert_allclose(ctrl.height_residual[[1, 3]], 0.0)
+    np.testing.assert_allclose(ctrl.height_residual_target[[1, 3]], 0.0)
+    np.testing.assert_allclose(ctrl.height_residual_target[[0, 2]], 0.03)

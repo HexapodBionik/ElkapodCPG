@@ -30,6 +30,9 @@ class BaseCPGController:
     batch_size - optional number B of independent CPGs advanced together (e.g. parallel
                  simulated robots). All per-leg arrays and outputs then gain a leading
                  batch axis: parameters (B, N), state (B, N, 3), foot positions (B, N, 3).
+    height_residual_tau - time constant [s] of the first-order low-pass on the per-leg foot
+                          height residual d (added to z in swing and stance); 0 applies a new
+                          residual target on the next step without filtering
     """
 
     def __init__(
@@ -44,7 +47,11 @@ class BaseCPGController:
         coupling_enabled: bool = True,
         state0: State | None = None,
         batch_size: int | None = None,
+        height_residual_tau: float = 0.0,
     ):
+        if not height_residual_tau >= 0.0:
+            raise ValueError(f"height_residual_tau must be >= 0, got {height_residual_tau}")
+        self._height_residual_tau = float(height_residual_tau)
         self._gait_phase = np.array(gait_phase, dtype=np.float64)
         if self._gait_phase.ndim != 1:
             raise ValueError(f"gait_phase must be a 1D vector, got shape {self._gait_phase.shape}")
@@ -70,6 +77,8 @@ class BaseCPGController:
             self._default_state0 if state0 is None else state0,
             coupling_enabled=coupling_enabled,
         )
+        self._height_residual = np.zeros(shape)
+        self._height_residual_target = np.zeros(shape)
 
     # --- state and parameters -------------------------------------------------------------
 
@@ -110,6 +119,29 @@ class BaseCPGController:
     @property
     def k(self) -> float:
         return self._network.k
+
+    @property
+    def height_residual(self) -> NDArray[np.float64]:
+        """Current (filtered) foot height residual d of each leg [m], (N,) or (B, N)."""
+        return self._height_residual.copy()
+
+    @property
+    def height_residual_target(self) -> NDArray[np.float64]:
+        """Commanded foot height residual the filter converges to [m], (N,) or (B, N)."""
+        return self._height_residual_target.copy()
+
+    def _set_height_residual(self, target: ArrayLike) -> None:
+        shape = self._oscillator.params_shape
+        arr = np.asarray(target, dtype=np.float64)
+        try:
+            arr = np.broadcast_to(arr, shape)
+        except ValueError:
+            raise ValueError(
+                f"height residual must be broadcastable to {shape}, got {arr.shape}"
+            ) from None
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"height residual must be finite, got {arr}")
+        self._height_residual_target = arr.copy()
 
     def _set_parameters(
         self,
@@ -167,6 +199,8 @@ class BaseCPGController:
         if env_ids is None:
             self._set_parameters(*self._initial_params)
             self._network.state = self._default_state0 if state0 is None else state0
+            self._height_residual[:] = 0.0
+            self._height_residual_target[:] = 0.0
             return
         if self.batch_size is None:
             raise ValueError("env_ids can only be used with a batched controller")
@@ -181,17 +215,26 @@ class BaseCPGController:
         state[idx] = self._default_state0[idx] if state0 is None else state0
         self._set_parameters(*params)
         self._network.state = state
+        self._height_residual[idx] = 0.0
+        self._height_residual_target[idx] = 0.0
 
     # --- output -----------------------------------------------------------------------------
 
     def foot_positions(self) -> NDArray[np.float64]:
         """Foot tip positions (N, 3) or (B, N, 3) as [x, y, z] for the current oscillator state."""
         state = self._network.state
-        return self._synthesizer.compute_foot_positions(state[..., 0], state[..., 1], state[..., 2])
+        return self._synthesizer.compute_foot_positions(
+            state[..., 0], state[..., 1], state[..., 2], self._height_residual
+        )
 
     def step(self, dt: float) -> NDArray[np.float64]:
         """Advance the CPG by one period dt and return foot positions (N, 3) or (B, N, 3)."""
         self._network.step(dt)
+        if self._height_residual_tau > 0.0:
+            alpha = 1.0 - np.exp(-dt / self._height_residual_tau)  # exact for a held target
+            self._height_residual += alpha * (self._height_residual_target - self._height_residual)
+        else:
+            self._height_residual = self._height_residual_target.copy()
         return self.foot_positions()
 
 
@@ -207,6 +250,11 @@ class CPGController(BaseCPGController):
         """Set any subset of the parameters, each a scalar (all legs) or an (N,) array.
         Takes effect on the next `step`; the oscillator state stays continuous."""
         self._set_parameters(mu, omega, psi)
+
+    def set_height_residual(self, d: ArrayLike) -> None:
+        """Set the foot height residual target [m], a scalar (all legs) or an (N,) array.
+        Takes effect on the next `step` (filtered if height_residual_tau > 0)."""
+        self._set_height_residual(d)
 
     def set_leg(
         self,
@@ -230,9 +278,11 @@ class CPGController(BaseCPGController):
 
 class RLCPGController(BaseCPGController):
     """CPG controller driven by a policy (e.g. PPO) with the action vector
-    [mu x N, omega x N, psi x N] (18 values for a hexapod).
+    [mu x N, omega x N, psi x N] (18 values for a hexapod), or with use_height_residual=True
+    [mu x N, omega x N, psi x N, d x N] (24 values), d being the foot height residual.
 
     bounds - parameter ranges; normalized actions in [-1, 1] are mapped linearly onto them.
+    use_height_residual - append the per-leg foot height residual block to the action.
     Other arguments as in `BaseCPGController`.
     """
 
@@ -249,6 +299,8 @@ class RLCPGController(BaseCPGController):
         state0: State | None = None,
         batch_size: int | None = None,
         bounds: CPGParameterBounds | None = None,
+        use_height_residual: bool = False,
+        height_residual_tau: float = 0.0,
     ):
         super().__init__(
             mu,
@@ -261,29 +313,31 @@ class RLCPGController(BaseCPGController):
             coupling_enabled,
             state0,
             batch_size,
+            height_residual_tau,
         )
         self.bounds = bounds if bounds is not None else CPGParameterBounds()
+        self._use_height_residual = bool(use_height_residual)
+
+    @property
+    def use_height_residual(self) -> bool:
+        return self._use_height_residual
 
     @property
     def action_dim(self) -> int:
-        return 3 * self.num_legs
+        return (4 if self._use_height_residual else 3) * self.num_legs
 
     @property
     def action_low(self) -> NDArray[np.float64]:
-        """Lower bounds of the raw (unnormalized) action, shape (3N,)."""
-        return self.bounds.low(self.num_legs)
+        """Lower bounds of the raw (unnormalized) action, shape (action_dim,)."""
+        return self.bounds.low(self.num_legs, self._use_height_residual)
 
     @property
     def action_high(self) -> NDArray[np.float64]:
-        """Upper bounds of the raw (unnormalized) action, shape (3N,)."""
-        return self.bounds.high(self.num_legs)
+        """Upper bounds of the raw (unnormalized) action, shape (action_dim,)."""
+        return self.bounds.high(self.num_legs, self._use_height_residual)
 
-    def action_to_parameters(
-        self, action: ArrayLike, normalized: bool = True
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-        """Map an action (3N,) or (B, 3N) to clipped (mu, omega, psi), each (N,) or (B, N).
-
-        For a batched controller a (3N,) action is applied to every batch element."""
+    def _map_action(self, action: ArrayLike, normalized: bool) -> NDArray[np.float64]:
+        """Action (A,) or (B, A), A = action_dim -> clipped parameter blocks (..., A / N, N)."""
         values = np.asarray(action, dtype=np.float64)
         batch = () if self.batch_size is None else (self.batch_size,)
         if values.shape not in ((self.action_dim,), (*batch, self.action_dim)):
@@ -293,15 +347,36 @@ class RLCPGController(BaseCPGController):
         low, high = self.action_low, self.action_high
         if normalized:
             values = low + 0.5 * (np.clip(values, -1.0, 1.0) + 1.0) * (high - low)
-        params = np.clip(values, low, high).reshape(*values.shape[:-1], 3, self.num_legs)
+        return np.clip(values, low, high).reshape(*values.shape[:-1], -1, self.num_legs)
+
+    def action_to_parameters(
+        self, action: ArrayLike, normalized: bool = True
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        """Map an action (A,) or (B, A), A = action_dim, to clipped (mu, omega, psi), each (N,)
+        or (B, N). The height residual block, if present, is not returned here.
+
+        For a batched controller an (A,) action is applied to every batch element."""
+        params = self._map_action(action, normalized)
         return params[..., 0, :], params[..., 1, :], params[..., 2, :]
 
+    def action_to_height_residual(
+        self, action: ArrayLike, normalized: bool = True
+    ) -> NDArray[np.float64]:
+        """Map the last N values of an action to the clipped height residual d [m]."""
+        if not self._use_height_residual:
+            raise ValueError("the controller was created with use_height_residual=False")
+        return self._map_action(action, normalized)[..., 3, :]
+
     def apply_action(self, action: ArrayLike, normalized: bool = True) -> None:
-        """Set mu, omega, psi of every leg from a policy action of shape (3N,) or (B, 3N).
+        """Set mu, omega, psi (and the height residual target, if enabled) of every leg from a
+        policy action of shape (A,) or (B, A), A = action_dim.
 
         normalized=True: action in [-1, 1] is mapped linearly onto the bounds (clipped).
         normalized=False: action holds raw parameter values, clipped to the bounds."""
-        self._set_parameters(*self.action_to_parameters(action, normalized))
+        params = self._map_action(action, normalized)
+        self._set_parameters(params[..., 0, :], params[..., 1, :], params[..., 2, :])
+        if self._use_height_residual:
+            self._set_height_residual(params[..., 3, :])
 
     def step(self, dt: float, action: ArrayLike | None = None) -> NDArray[np.float64]:
         """Apply `action` (normalized) if given, advance by dt and return foot positions."""
